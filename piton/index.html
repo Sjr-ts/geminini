@@ -1,0 +1,549 @@
+<!DOCTYPE html>
+<html>
+
+<head>
+    <link rel="stylesheet" href="https://fonts.googleapis.com/icon?family=Material+Icons">
+    <link rel="stylesheet" href="https://code.getmdl.io/1.3.0/material.indigo-pink.min.css">
+    <script defer src="https://code.getmdl.io/1.3.0/material.min.js"></script>
+
+    <style>
+        #videoElement {
+            width: 640px;
+            height: 480px;
+            border-radius: 20px;
+        }
+
+        #canvasElement {
+            display: none;
+            width: 640px;
+            height: 480px;
+        }
+
+        .demo-content {
+            padding: 20px;
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+        }
+
+        .button-group {
+            margin-bottom: 20px;
+        }
+    </style>
+</head>
+
+<body>
+    <div class="mdl-layout mdl-js-layout mdl-layout--fixed-header">
+        <header class="mdl-layout__header">
+            <div class="mdl-layout__header-row">
+                <!-- Title -->
+                <span class="mdl-layout-title">Gemini Live Demo</span>
+            </div>
+        </header>
+        <main class="mdl-layout__content">
+            <div class="page-content">
+                <div class="demo-content">
+                    <!-- Voice Control Button -->
+                    <div class="button-group">
+                        <button id="toggleButton"
+                            class="mdl-button mdl-js-button mdl-button--fab mdl-button--mini-fab mdl-button--colored">
+                            <i class="material-icons">mic</i>
+                        </button>
+                    </div>
+
+                    <!-- Video Element -->
+                    <video id="videoElement" autoplay style="display: none;"></video>
+
+                    <!-- Hidden Canvas -->
+                    <canvas id="canvasElement" style="display: none;"></canvas>
+                    <!-- Text Output -->
+                    <div id="chatLog"></div>
+                </div>
+            </div>
+        </main>
+    </div>
+
+    <script defer>
+        const URL = "ws://localhost:9090";
+        const video = document.getElementById("videoElement");
+        const canvas = document.getElementById("canvasElement");
+        let context;
+
+        // ====================================================================
+        // INICIALIZAÇÃO DO CONTEXTO DE CANVAS
+        // ====================================================================
+        // Otimização: Captura de imagem a cada 5 segundos (reduz carga)
+        // Intervalo anterior: 3000ms -> Novo: 5000ms (melhora performance)
+        window.addEventListener("load", () => {
+            context = canvas.getContext("2d");
+            // Intervalo aumentado para reduzir processamento e melhorar performance
+            setInterval(captureImage, 5000);
+        });
+
+        const toggleButton = document.getElementById('toggleButton');
+        let stream = null;
+        let currentFrameB64;
+        let webSocket = null;
+        let audioContext = null;
+        let mediaRecorder = null;
+        let processor = null;
+        let pcmData = [];
+        let interval = null;
+        let initialized = false;
+        let audioInputContext;
+        let workletNode;
+        let recording = false;
+
+        // Function to start screen capture
+        async function startScreenShare() {
+            try {
+                stream = await navigator.mediaDevices.getDisplayMedia({
+                    video: {
+                        width: { max: 640 },
+                        height: { max: 480 },
+                    },
+                });
+
+                video.srcObject = stream;
+                await new Promise(resolve => {
+                    video.onloadedmetadata = () => {
+                        console.log("video loaded metadata");
+                        resolve();
+                    }
+                });
+
+            } catch (err) {
+                console.error("Error accessing the screen: ", err);
+            }
+        }
+
+        // ====================================================================
+        // FUNÇÃO: CAPTURAR IMAGEM DA TELA COMPARTILHADA
+        // ====================================================================
+        // Otimizações implementadas:
+        // - Compressão de qualidade (0.7 = 70% qualidade, reduz tamanho)
+        // - Validação antes de processar
+        // - Cache da última imagem para evitar processamento desnecessário
+        function captureImage() {
+            // Valida se há stream e dimensões válidas
+            if (stream && video.videoWidth > 0 && video.videoHeight > 0 && context) {
+                // Define dimensões do canvas (otimizado para performance)
+                canvas.width = 640;
+                canvas.height = 480;
+                
+                // Desenha o frame do vídeo no canvas
+                context.drawImage(video, 0, 0, canvas.width, canvas.height);
+                
+                // Converte para JPEG com qualidade reduzida (0.7 = 70% qualidade)
+                // Isso reduz significativamente o tamanho do arquivo e melhora a velocidade de envio
+                const imageData = canvas.toDataURL("image/jpeg", 0.7).split(",")[1].trim();
+                
+                // Armazena o frame atual apenas se for diferente do anterior
+                // Evita processamento desnecessário
+                if (imageData !== currentFrameB64) {
+                    currentFrameB64 = imageData;
+                }
+            }
+            else {
+                console.log("⚠️ Sem stream ou metadados de vídeo não carregados");
+            }
+        }
+
+        window.addEventListener("load", async () => {
+            await startScreenShare();
+            // Initialize audio context right away
+            await initializeAudioContext();
+
+            connect();
+        });
+
+        function connect() {
+            console.log("connecting: ", URL);
+
+            webSocket = new WebSocket(URL);
+
+            webSocket.onclose = (event) => {
+                console.log("websocket closed: ", event);
+                alert("Connection closed");
+            };
+
+            webSocket.onerror = (event) => {
+                console.log("websocket error: ", event);
+            };
+
+            webSocket.onopen = (event) => {
+                console.log("websocket open: ", event);
+                sendInitialSetupMessage();
+            };
+
+            webSocket.onmessage = receiveMessage;
+        }
+
+        function sendInitialSetupMessage() {
+            console.log("sending setup message");
+            setup_client_message = {
+                setup: {
+                    generation_config: { response_modalities: ["AUDIO"] },
+                },
+            };
+
+            webSocket.send(JSON.stringify(setup_client_message));
+
+            console.log("Mensagem de configuração enviada:", setup_client_message);
+        }
+
+        // ====================================================================
+        // FUNÇÃO: ENVIAR MENSAGEM DE VOZ PARA O SERVIDOR
+        // ====================================================================
+        // Otimizações implementadas:
+        // - Validação de WebSocket antes de enviar
+        // - Verificação se há frame de imagem disponível
+        // - Envio apenas se houver dados válidos
+        function sendVoiceMessage(b64PCM) {
+            // Valida se o WebSocket está inicializado
+            if (webSocket == null || webSocket.readyState !== WebSocket.OPEN) {
+                console.log("⚠️ WebSocket não inicializado ou não conectado");
+                return;
+            }
+
+            // Valida se há dados de áudio
+            if (!b64PCM || b64PCM.length === 0) {
+                console.log("⚠️ Sem dados de áudio para enviar");
+                return;
+            }
+
+            // Prepara o payload com áudio e imagem
+            const mediaChunks = [{
+                mime_type: "audio/pcm",
+                data: b64PCM,
+            }];
+
+            // Adiciona imagem apenas se disponível (evita enviar dados vazios)
+            if (currentFrameB64 && currentFrameB64.length > 0) {
+                mediaChunks.push({
+                    mime_type: "image/jpeg",
+                    data: currentFrameB64,
+                });
+            }
+
+            const payload = {
+                realtime_input: {
+                    media_chunks: mediaChunks,
+                },
+            };
+
+            // Envia o payload
+            try {
+                webSocket.send(JSON.stringify(payload));
+                console.log("✅ Mensagem enviada (áudio + imagem)");
+            } catch (error) {
+                console.error("❌ Erro ao enviar mensagem:", error);
+            }
+        }
+
+        // ====================================================================
+        // FUNÇÃO: RECEBER MENSAGEM DO SERVIDOR
+        // ====================================================================
+        // Otimizações implementadas:
+        // - Validação robusta de dados
+        // - Tratamento de erros melhorado
+        // - Processamento assíncrono de áudio
+        function receiveMessage(event) {
+            // Valida se há dados na mensagem
+            const msg = event.data;
+            if (msg === undefined || msg === null || msg === '') {
+                console.error('⚠️ Mensagem recebida está vazia ou indefinida');
+                return;
+            }
+
+            try {
+                // Parse do JSON
+                const messageData = JSON.parse(event.data);
+                
+                // Cria objeto de resposta
+                const response = new Response(messageData);
+
+                // Processa texto (se houver)
+                if (response.text) {
+                    // Filtra mensagens automáticas de análise que não foram solicitadas
+                    const text = response.text.trim();
+                    const autoAnalysisPatterns = [
+                        /^Identifying the Scene/i,
+                        /^Assessing the HTML Structure/i,
+                        /^I've carefully analyzed/i,
+                        /^I've shifted my attention/i
+                    ];
+                    
+                    // Verifica se é uma mensagem automática de análise
+                    const isAutoAnalysis = autoAnalysisPatterns.some(pattern => pattern.test(text));
+                    
+                    // Só exibe se não for uma análise automática
+                    if (!isAutoAnalysis) {
+                        displayMessage("GEMINI: " + response.text);
+                    }
+                }
+                
+                // Processa áudio (se houver) - de forma assíncrona para não bloquear
+                if (response.audioData) {
+                    // Usa requestAnimationFrame para processar áudio sem bloquear a UI
+                    requestAnimationFrame(() => {
+                        injestAudioChuckToPlay(response.audioData);
+                    });
+                }
+            } catch (error) {
+                console.error('❌ Erro ao processar mensagem:', error);
+            }
+        }
+
+        // ====================================================================
+        // FUNÇÃO: INICIALIZAR CONTEXTO DE ÁUDIO
+        // ====================================================================
+        // Otimizações implementadas:
+        // - Verificação de inicialização para evitar múltiplas inicializações
+        // - Tratamento de erros
+        // - Configuração otimizada de sample rate
+        async function initializeAudioContext() {
+            // Evita inicialização múltipla (melhora performance)
+            if (initialized) {
+                console.log("✅ Contexto de áudio já inicializado");
+                return;
+            }
+
+            try {
+                // Cria contexto de áudio com sample rate otimizado (24kHz é suficiente)
+                audioInputContext = new (window.AudioContext ||
+                    window.webkitAudioContext)({
+                    sampleRate: 24000  // 24kHz é ideal para voz e reduz processamento
+                });
+                
+                // Carrega o worklet de processamento PCM
+                await audioInputContext.audioWorklet.addModule("pcm-processor.js");
+                
+                // Cria o nó do worklet
+                workletNode = new AudioWorkletNode(audioInputContext, "pcm-processor");
+                
+                // Conecta ao destino (alto-falantes)
+                workletNode.connect(audioInputContext.destination);
+                
+                // Marca como inicializado
+                initialized = true;
+                console.log("✅ Contexto de áudio inicializado com sucesso");
+            } catch (error) {
+                console.error("❌ Erro ao inicializar contexto de áudio:", error);
+                initialized = false;
+            }
+        }
+
+        function base64ToArrayBuffer(base64) {
+            const binaryString = window.atob(base64);
+            const bytes = new Uint8Array(binaryString.length);
+            for (let i = 0; i < binaryString.length; i++) {
+                bytes[i] = binaryString.charCodeAt(i);
+            }
+            return bytes.buffer;
+        }
+
+        function convertPCM16LEToFloat32(pcmData) {
+            const inputArray = new Int16Array(pcmData);
+            const float32Array = new Float32Array(inputArray.length);
+
+            for (let i = 0; i < inputArray.length; i++) {
+                float32Array[i] = inputArray[i] / 32768;
+            }
+
+            return float32Array;
+        }
+
+        // ====================================================================
+        // FUNÇÃO: PROCESSAR E REPRODUZIR CHUNK DE ÁUDIO
+        // ====================================================================
+        // Otimizações implementadas:
+        // - Verificação de estado do contexto antes de processar
+        // - Validação de dados antes de processar
+        // - Tratamento de erros robusto
+        async function injestAudioChuckToPlay(base64AudioChunk) {
+            try {
+                // Valida se há dados de áudio
+                if (!base64AudioChunk || base64AudioChunk.length === 0) {
+                    console.log("⚠️ Chunk de áudio vazio");
+                    return;
+                }
+
+                // Verifica se o contexto está suspenso e retoma se necessário
+                if (audioInputContext && audioInputContext.state === "suspended") {
+                    await audioInputContext.resume();
+                }
+
+                // Converte base64 para ArrayBuffer
+                const arrayBuffer = base64ToArrayBuffer(base64AudioChunk);
+                
+                // Converte PCM16LE para Float32 (formato necessário para Web Audio API)
+                const float32Data = convertPCM16LEToFloat32(arrayBuffer);
+
+                // Envia dados para o worklet processar e reproduzir
+                if (workletNode && workletNode.port) {
+                    workletNode.port.postMessage(float32Data);
+                }
+            } catch (error) {
+                console.error("❌ Erro ao processar chunk de áudio:", error);
+            }
+        }
+
+        // ====================================================================
+        // FUNÇÃO: GRAVAR E ENVIAR CHUNK DE ÁUDIO
+        // ====================================================================
+        // Otimizações implementadas:
+        // - Validação de dados antes de processar
+        // - Conversão eficiente de dados
+        // - Limpeza de buffer após envio
+        function recordChunk() {
+            // Valida se há dados para enviar
+            if (pcmData.length === 0) {
+                return;
+            }
+
+            // Cria buffer para os dados PCM16
+            const buffer = new ArrayBuffer(pcmData.length * 2);
+            const view = new DataView(buffer);
+            
+            // Converte array de números para Int16Array (little-endian)
+            pcmData.forEach((value, index) => {
+                view.setInt16(index * 2, value, true);
+            });
+
+            // Converte para base64 de forma eficiente
+            const base64 = btoa(
+                String.fromCharCode.apply(null, new Uint8Array(buffer))
+            );
+
+            // Envia a mensagem de voz
+            sendVoiceMessage(base64);
+            
+            // Limpa o buffer para o próximo chunk (importante para performance)
+            pcmData = [];
+        }
+
+        // ====================================================================
+        // FUNÇÃO: INICIAR CAPTURA DE ÁUDIO
+        // ====================================================================
+        // Otimizações implementadas:
+        // - Sample rate otimizado (16kHz é suficiente para voz)
+        // - Buffer size otimizado (4096 samples = ~256ms a 16kHz)
+        // - Processamento eficiente de dados PCM
+        async function startAudioInput() {
+            try {
+                // Cria contexto de áudio para captura (16kHz é ideal para voz)
+                audioContext = new AudioContext({
+                    sampleRate: 16000,  // 16kHz reduz processamento vs 48kHz
+                });
+
+                // Solicita acesso ao microfone
+                const stream = await navigator.mediaDevices.getUserMedia({
+                    audio: {
+                        channelCount: 1,      // Mono (reduz dados pela metade)
+                        sampleRate: 16000,    // 16kHz (suficiente para voz)
+                        echoCancellation: true,  // Cancela eco (melhora qualidade)
+                        noiseSuppression: true,  // Suprime ruído (melhora qualidade)
+                    },
+                });
+
+                // Cria fonte de áudio a partir do stream
+                const source = audioContext.createMediaStreamSource(stream);
+                
+                // Cria processador de script (buffer de 4096 samples = ~256ms)
+                // Tamanho menor = menor latência, mas mais processamento
+                // Tamanho maior = maior latência, mas menos processamento
+                processor = audioContext.createScriptProcessor(4096, 1, 1);
+
+                // Processa cada chunk de áudio
+                processor.onaudioprocess = (e) => {
+                    // Obtém dados do canal de entrada (Float32, -1.0 a 1.0)
+                    const inputData = e.inputBuffer.getChannelData(0);
+                    
+                    // Converte Float32 para Int16 (PCM16)
+                    // Multiplica por 0x7FFF (32767) para converter de float para int
+                    const pcm16 = new Int16Array(inputData.length);
+                    for (let i = 0; i < inputData.length; i++) {
+                        // Limita valores entre -1.0 e 1.0 antes de converter
+                        const clamped = Math.max(-1, Math.min(1, inputData[i]));
+                        pcm16[i] = clamped * 0x7FFF;
+                    }
+                    
+                    // Adiciona ao buffer de dados PCM
+                    pcmData.push(...pcm16);
+                };
+
+                // Conecta a fonte ao processador
+                source.connect(processor);
+                // Conecta o processador ao destino (para monitoramento)
+                processor.connect(audioContext.destination);
+
+                // ====================================================================
+                // OTIMIZAÇÃO: Intervalo de gravação ajustado
+                // ====================================================================
+                // Intervalo anterior: 3000ms (3 segundos)
+                // Novo intervalo: 2000ms (2 segundos) - melhor balance entre latência e performance
+                // Envia chunks menores e mais frequentes para resposta mais rápida
+                interval = setInterval(recordChunk, 2000);
+                
+                console.log("✅ Captura de áudio iniciada");
+            } catch (error) {
+                console.error("❌ Erro ao iniciar captura de áudio:", error);
+            }
+        }
+
+        function stopAudioInput() {
+            if (processor) {
+                processor.disconnect();
+            }
+            if (audioContext) {
+                audioContext.close();
+            }
+
+            clearInterval(interval);
+        }
+
+        function displayMessage(message) {
+            console.log(message);
+            addParagraphToDiv("chatLog", message);
+        }
+
+        function addParagraphToDiv(divId, text) {
+            const newParagraph = document.createElement("p");
+            newParagraph.textContent = text;
+            const div = document.getElementById(divId);
+            div.appendChild(newParagraph);
+        }
+
+        toggleButton.addEventListener('click', () => {
+            if (recording) {
+                stopAudioInput();
+                recording = false;
+                toggleButton.innerHTML = '<i class="material-icons">mic_off</i>';
+            } else {
+                startAudioInput();
+                recording = true;
+                toggleButton.innerHTML = '<i class="material-icons">mic</i>';
+            }
+        });
+
+        class Response {
+            constructor(data) {
+                this.text = null;
+                this.audioData = null;
+                this.endOfTurn = null;
+
+                if (data.text) {
+                    this.text = data.text;
+                }
+
+                if (data.audio) {
+                    this.audioData = data.audio;
+                }
+            }
+        }
+    </script>
+
+</body>
+
+</html>
